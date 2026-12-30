@@ -7,6 +7,10 @@ import '../../../core/network/kugou_session.dart';
 import '../../../shared/widgets/page_container.dart';
 import '../../../shared/widgets/app_snack_bar.dart';
 import '../../../theme/app_spacing.dart';
+import '../../update/application/update_controller.dart';
+import '../../update/domain/app_release.dart';
+import '../../update/presentation/update_dialog.dart';
+import '../../shortcuts/presentation/shortcut_settings_section.dart';
 import '../../vip/application/daily_vip_controller.dart';
 import '../application/settings_controller.dart';
 import '../../../theme/app_palette.dart';
@@ -15,7 +19,7 @@ import '../../../theme/app_palette.dart';
 ///
 /// 账号、登录 / 退出登录等个人信息已迁出，统一放 `/profile`（见 ProfilePage）。
 ///
-/// 骨架期所有开关仅作用于内存态；TODO(storage): 接入 Hive settings box（文档 §8）。
+/// 所有开关都会真实落盘（`settings.json`，见 [SettingsController]），启动时恢复。
 class SettingsPage extends ConsumerWidget {
   const SettingsPage({super.key});
 
@@ -27,6 +31,7 @@ class SettingsPage extends ConsumerWidget {
     );
     final KugouSession session = ref.watch(kugouSessionProvider);
     final DailyVipState vipState = ref.watch(dailyVipControllerProvider);
+    final UpdateState updateState = ref.watch(updateControllerProvider);
     final ThemeData theme = Theme.of(context);
 
     return PageContainer(
@@ -126,6 +131,13 @@ class SettingsPage extends ConsumerWidget {
                 value: settings.showLyricOnBar,
                 onChanged: controller.setShowLyricOnBar,
               ),
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                title: const Text('显示歌词翻译'),
+                subtitle: const Text('播放页歌词区在主歌词下方显示译文（歌曲无翻译时不占位）'),
+                value: settings.showLyricTranslation,
+                onChanged: controller.setShowLyricTranslation,
+              ),
             ],
           ),
           _SettingSection(
@@ -163,6 +175,7 @@ class SettingsPage extends ConsumerWidget {
               ),
             ],
           ),
+          const ShortcutSettingsSection(),
           _SettingSection(
             title: '关于',
             children: <Widget>[
@@ -170,22 +183,81 @@ class SettingsPage extends ConsumerWidget {
                 contentPadding: EdgeInsets.zero,
                 title: Text(AppConstants.appName),
                 subtitle: Text(
-                  '版本 ${AppConstants.appVersion}',
+                  updateState.hasUpdate
+                      ? '版本 ${AppConstants.appVersion} · 新版本 ${updateState.latest?.version ?? ''}'
+                      : '版本 ${AppConstants.appVersion}',
                 ),
                 trailing: TextButton(
-                  onPressed: () => showAppSnackBar(
-                    context,
-                    '骨架期暂未接入检查更新',
-                    kind: AppSnackKind.warning,
+                  onPressed: updateState.status == UpdateStatus.checking
+                      ? null
+                      : () => _checkUpdate(context, ref),
+                  child: Text(
+                    updateState.status == UpdateStatus.checking
+                        ? '检查中…'
+                        : '检查更新',
                   ),
-                  child: const Text('检查更新'),
                 ),
               ),
+              if (updateState.lastCheckedAt != null)
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  dense: true,
+                  title: Text(
+                    '上次检查：${_formatCheckTime(updateState.lastCheckedAt!)}',
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: context.palette.textSecondary,
+                    ),
+                  ),
+                ),
+              if (updateState.status == UpdateStatus.downloaded)
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('安装包已下载'),
+                  subtitle: Text(
+                    updateState.downloadedPath,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                  trailing: FilledButton.tonal(
+                    onPressed: () => ref
+                        .read(updateControllerProvider.notifier)
+                        .installDownloaded(),
+                    child: const Text('启动安装'),
+                  ),
+                ),
             ],
           ),
         ],
       ),
     );
+  }
+
+  /// 检查更新：有更新直接弹版本对话框，没更新 / 失败用提示条说明。
+  Future<void> _checkUpdate(BuildContext context, WidgetRef ref) async {
+    final UpdateController controller = ref.read(
+      updateControllerProvider.notifier,
+    );
+    final AppRelease? release = await controller.check();
+    if (!context.mounted) {
+      return;
+    }
+    if (release != null) {
+      await showUpdateDialog(context, ref);
+      return;
+    }
+    final UpdateState state = ref.read(updateControllerProvider);
+    final bool failed = state.status == UpdateStatus.failed;
+    showAppSnackBar(
+      context,
+      failed ? state.message : '已是最新版本 ${state.currentVersion}',
+      kind: failed ? AppSnackKind.error : AppSnackKind.success,
+    );
+  }
+
+  static String _formatCheckTime(DateTime time) {
+    String two(int value) => value.toString().padLeft(2, '0');
+    return '${time.year}-${two(time.month)}-${two(time.day)} '
+        '${two(time.hour)}:${two(time.minute)}';
   }
 }
 

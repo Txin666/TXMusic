@@ -456,7 +456,7 @@ class _TrayPanelViewState extends State<TrayPanelView> {
           _PanelActionTile(
             icon: Icons.open_in_new_rounded,
             label: '显示主窗口',
-            shortcut: 'Ctrl+M',
+            // shortcut: 'Ctrl+M',
             onTap: () => _dispatch(TrayPanelAction.showMainWindow),
           ),
           _PanelActionTile(
@@ -465,7 +465,7 @@ class _TrayPanelViewState extends State<TrayPanelView> {
                 : Icons.favorite_border_rounded,
             iconColor: _state.liked ? _accent : null,
             label: _state.liked ? '取消收藏' : '收藏当前歌曲',
-            shortcut: 'Ctrl+L',
+            // shortcut: 'Ctrl+L',
             enabled: hasSong,
             onTap: () => _dispatch(TrayPanelAction.toggleFavorite),
           ),
@@ -473,15 +473,13 @@ class _TrayPanelViewState extends State<TrayPanelView> {
             icon: Icons.repeat_rounded,
             iconColor: _state.repeatActive ? _accent : null,
             label: '播放模式 · ${_state.repeatLabel}',
-            shortcut: 'Ctrl+R',
+            // shortcut: 'Ctrl+R',
             onTap: () => _dispatch(TrayPanelAction.cycleRepeatMode),
           ),
           _PanelActionTile(
             icon: Icons.queue_music_rounded,
-            label: _state.favoriteCount > 0
-                ? '我喜欢（${_state.favoriteCount}）'
-                : '我喜欢',
-            shortcut: 'Ctrl+F',
+            label:'我喜欢',
+            // shortcut: 'Ctrl+F',
             onTap: () => _dispatch(TrayPanelAction.openLibrary),
           ),
           _PanelActionTile(
@@ -492,7 +490,7 @@ class _TrayPanelViewState extends State<TrayPanelView> {
           _PanelActionTile(
             icon: Icons.power_settings_new_rounded,
             label: '退出 TX Music',
-            shortcut: 'Ctrl+Q',
+            // shortcut: 'Ctrl+Q',
             danger: true,
             onTap: () => _dispatch(TrayPanelAction.quit),
           ),

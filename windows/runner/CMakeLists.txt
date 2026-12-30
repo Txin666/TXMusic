@@ -8,7 +8,9 @@ project(runner LANGUAGES CXX)
 # Any new source files that you add to the application should be added here.
 add_executable(${BINARY_NAME} WIN32
   "flutter_window.cpp"
+  "hotkey_native.cpp"
   "main.cpp"
+  "smtc_native.cpp"
   "tray_panel_native.cpp"
   "utils.cpp"
   "win32_window.cpp"
@@ -41,6 +43,10 @@ target_link_libraries(${BINARY_NAME} PRIVATE "dwmapi.lib")
 target_link_libraries(${BINARY_NAME} PRIVATE "comctl32.lib")
 # GetDpiForMonitor：把面板的逻辑坐标换算成物理像素。
 target_link_libraries(${BINARY_NAME} PRIVATE "shcore.lib")
+# SMTC：RoGetActivationFactory / RoActivateInstance 在 runtimeobject，
+# RuntimeClass_* 激活工厂 GUID 与系统媒体 API 的导入符号在 windowsapp。
+target_link_libraries(${BINARY_NAME} PRIVATE "runtimeobject.lib")
+target_link_libraries(${BINARY_NAME} PRIVATE "windowsapp.lib")
 target_include_directories(${BINARY_NAME} PRIVATE "${CMAKE_SOURCE_DIR}")
 
 # 源码含中文注释，统一按 UTF-8 解析；否则 MSVC 按系统代码页（GBK）读源码时，

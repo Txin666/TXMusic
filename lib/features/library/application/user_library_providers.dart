@@ -96,7 +96,8 @@ String describeLibraryError(Object error) {
   if (error is KugouApiException) {
     switch (error.code) {
       case 30227:
-        return '上游拒绝读取云歌单（30227）：账号可能没有云歌单数据，或当前登录态无权访问';
+        return '上游拒绝读取云歌单（30227）：该账号云端还没建档（新账号必须在官方端'
+            '收藏任意一首完成初始化），或当前登录态无权访问';
       case 20006:
         return '云歌单加密参数被拒绝（20006）：请重新登录后再试';
       case 20010:

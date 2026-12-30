@@ -6,12 +6,17 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../core/desktop/desktop_host.dart';
 import '../../core/desktop/panel/tray_panel_host.dart';
 import '../../core/desktop/panel/tray_panel_models.dart';
+import '../../core/desktop/system_media.dart';
 import '../../core/desktop/taskbar_thumbnail_toolbar.dart';
 import '../../core/network/kugou_client.dart';
 import '../../features/library/application/library_providers.dart';
 import '../../features/player/application/player_controller.dart';
 import '../../features/player/domain/playback_state.dart';
+import '../../features/shortcuts/presentation/shortcut_listener.dart';
 import '../../features/song/domain/song.dart';
+import '../../features/update/application/update_controller.dart';
+import '../../features/update/domain/app_release.dart';
+import '../../features/update/presentation/update_dialog.dart';
 import '../../routing/app_router.dart';
 import '../../routing/app_routes.dart';
 import '../../theme/app_palette.dart';
@@ -40,6 +45,46 @@ class _AppWindowFrameState extends ConsumerState<AppWindowFrame> {
 
     unawaited(host.attachWindow());
     unawaited(_initDesktopIntegration(host));
+    unawaited(_checkUpdateOnStartup());
+  }
+
+  /// 启动后静默查一次新版本：有更新就弹提示条，用户点「查看」才进对话框。
+  ///
+  /// 延迟几秒再查，避免和启动链路（本地音乐服务、托盘、SMTC）抢网络和 UI。
+  Future<void> _checkUpdateOnStartup() async {
+    if (!DesktopHost.isSupported) {
+      return;
+    }
+    await Future<void>.delayed(const Duration(seconds: 8));
+    if (!mounted) {
+      return;
+    }
+    final UpdateController controller = ref.read(
+      updateControllerProvider.notifier,
+    );
+    final AppRelease? release = await controller.check(silent: true);
+    if (!mounted || release == null) {
+      return;
+    }
+    if (!ref.read(updateControllerProvider).shouldNotify) {
+      return;
+    }
+    final ScaffoldMessengerState? messenger =
+        DesktopHost.instance.messengerKey.currentState;
+    if (messenger == null) {
+      return;
+    }
+    showAppSnackBarWith(
+      messenger,
+      '发现新版本 ${release.version}',
+      kind: AppSnackKind.info,
+      actionLabel: '查看',
+      onAction: () {
+        if (mounted) {
+          unawaited(showUpdateDialog(context, ref));
+        }
+      },
+    );
   }
 
   /// 桌面侧原生集成：托盘点击弹自定义面板、任务栏缩略图工具栏、面板状态同步。
@@ -65,11 +110,35 @@ class _AppWindowFrameState extends ConsumerState<AppWindowFrame> {
       isPlaying: snapshot.isPlaying,
     );
 
+    // 系统媒体控件：系统浮层 / 锁屏 / 媒体键的统一入口，回调同样走控制器。
+    await SystemMedia.initialize(
+      onPlay: _resume,
+      onPause: _pause,
+      onPrevious: _skipPrevious,
+      onNext: _skipNext,
+      onSeek: _seek,
+    );
+
     await _syncPanelState(snapshot);
   }
 
   void _togglePlayPause() =>
       ref.read(playerControllerProvider.notifier).togglePlayPause();
+
+  /// 系统侧给的是明确的「播放」意图，这里不做 toggle，避免与系统状态打架。
+  void _resume() {
+    final PlayerController controller = ref.read(
+      playerControllerProvider.notifier,
+    );
+    if (!ref.read(playerControllerProvider).isPlaying) {
+      unawaited(controller.resume());
+    }
+  }
+
+  void _pause() => ref.read(playerControllerProvider.notifier).pause();
+
+  void _seek(Duration position) =>
+      ref.read(playerControllerProvider.notifier).seek(position);
 
   void _skipPrevious() =>
       ref.read(playerControllerProvider.notifier).skipPrevious();
@@ -137,8 +206,7 @@ class _AppWindowFrameState extends ConsumerState<AppWindowFrame> {
       return;
     }
     final Song? song = snapshot.currentSong;
-    final bool liked =
-        song != null && ref.read(isFavoriteProvider)(song.hash);
+    final bool liked = song != null && ref.read(isFavoriteProvider)(song.hash);
 
     await TrayPanelHost.instance.pushState(
       TrayPanelState(
@@ -161,6 +229,7 @@ class _AppWindowFrameState extends ConsumerState<AppWindowFrame> {
       ),
     );
     await TaskbarThumbnailToolbar.syncPlaybackState(snapshot.isPlaying);
+    await SystemMedia.sync(snapshot);
   }
 
   @override
@@ -198,8 +267,12 @@ class _AppWindowFrameState extends ConsumerState<AppWindowFrame> {
 
     final Color windowColor = context.palette.background;
 
+    // 应用内快捷键挂在外壳最外层：覆盖所有路由与浮层，且能感知真实修饰键状态，
+    // 避免输入框里打字时被快捷键吞掉。非桌面平台同样透传，行为不变。
+    final Widget content = ShortcutListener(child: widget.child);
+
     if (!DesktopHost.isDesktopPlatform) {
-      return widget.child;
+      return content;
     }
 
     // 窗口原生底色跟随当前主题：浅色主题下缩放 / 重绘时边缘不再露出深色底。
@@ -209,7 +282,7 @@ class _AppWindowFrameState extends ConsumerState<AppWindowFrame> {
     return Column(
       children: <Widget>[
         const WindowTitleBar(),
-        Expanded(child: widget.child),
+        Expanded(child: content),
       ],
     );
   }

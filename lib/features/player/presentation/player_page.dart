@@ -23,6 +23,7 @@ import '../../lyric/domain/lyric_index.dart';
 import '../../lyric/domain/lyric_line.dart';
 import '../../player/application/player_controller.dart';
 import '../../player/domain/playback_state.dart';
+import '../../settings/application/settings_controller.dart';
 import '../../song/domain/song.dart';
 import '../../../theme/app_palette.dart';
 
@@ -61,6 +62,10 @@ class PlayerPage extends ConsumerWidget {
     final Song song = playback.currentSong!;
     final AsyncValue<List<LyricLine>> lyricsAsync = ref.watch(
       lyricLinesProvider(lyricKeyOf(song)),
+    );
+    // 歌词翻译开关（设置页可关，默认开启；关闭后列表行高回落到单行紧凑样式）。
+    final bool showTranslation = ref.watch(
+      settingsControllerProvider.select((SettingsState s) => s.showLyricTranslation),
     );
 
     return Scaffold(
@@ -189,6 +194,7 @@ class PlayerPage extends ConsumerWidget {
                                       lyricsAsync: lyricsAsync,
                                       position: playback.position,
                                       onSeek: controller.seek,
+                                      showTranslation: showTranslation,
                                     ),
                                   ),
                                 ],
@@ -250,19 +256,30 @@ class _LyricPane extends StatefulWidget {
     required this.lyricsAsync,
     required this.position,
     required this.onSeek,
+    required this.showTranslation,
   });
 
   final AsyncValue<List<LyricLine>> lyricsAsync;
   final Duration position;
   final ValueChanged<Duration> onSeek;
 
+  /// 设置页「显示歌词翻译」开关：关闭后即使歌词带译文也只渲染原文。
+  final bool showTranslation;
+
   @override
   State<_LyricPane> createState() => _LyricPaneState();
 }
 
 class _LyricPaneState extends State<_LyricPane> {
-  /// 每行固定高度：固定 itemExtent 才能用滚动偏移精确算出「第几行居中」。
+  /// 单行（无译文）固定高度：固定 itemExtent 才能用滚动偏移精确算出「第几行居中」。
   static const double _lineExtent = 56;
+
+  /// 带译文时的行高：主歌词 + 小一号译文上下叠放，固定成一个更高的槽位，
+  /// 这样 itemExtent 仍然固定（滚动偏移换算不变），译文也不会被裁切。
+  static const double _translatedLineExtent = 76;
+
+  /// 当前实际生效的行高：随「是否有译文 + 开关状态」切换，滚动换算用同一个值。
+  double _activeExtent = _lineExtent;
 
   /// 播放位置跳变超过这个阈值（拖动进度条 / 重播）就恢复自动跟随。
   static const Duration _seekThreshold = Duration(seconds: 2);
@@ -311,6 +328,18 @@ class _LyricPaneState extends State<_LyricPane> {
       }
       return;
     }
+    // 翻译开关切换会改变行高，滚动偏移需要重新对齐当前行。
+    if (oldWidget.showTranslation != widget.showTranslation) {
+      _followedLine = -1;
+      if (_autoFollow) {
+        final int line = _currentLine;
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted && _autoFollow) {
+            _scrollToLine(line, animate: false);
+          }
+        });
+      }
+    }
     // 位置被外部大幅改动（拖动进度条、重播）时恢复跟随，否则会一直卡在手动态。
     final int delta = (widget.position - oldWidget.position).inMilliseconds
         .abs();
@@ -337,7 +366,7 @@ class _LyricPaneState extends State<_LyricPane> {
     if (!_scroll.hasClients) {
       return;
     }
-    final double target = (line * _lineExtent).clamp(
+    final double target = (line * _activeExtent).clamp(
       0.0,
       _scroll.position.maxScrollExtent,
     );
@@ -451,6 +480,14 @@ class _LyricPaneState extends State<_LyricPane> {
 
         final int currentLine = LyricIndex.indexAt(lyrics, widget.position);
         _currentLine = currentLine;
+        // 只有「开关打开 + 这首歌确实带译文」才启用双行槽位，
+        // 无译文的歌仍走原来的紧凑行高，不占位、不留白。
+        final bool withTranslation =
+            widget.showTranslation &&
+            lyrics.any((LyricLine line) => line.hasTranslation);
+        _activeExtent = withTranslation
+            ? _translatedLineExtent
+            : _lineExtent;
         if (currentLine != _followedLine) {
           _followedLine = currentLine;
           if (_autoFollow) {
@@ -477,7 +514,7 @@ class _LyricPaneState extends State<_LyricPane> {
             stops: <double>[0, 0.1, 0.9, 1],
           ).createShader(bounds),
           blendMode: BlendMode.dstIn,
-          child: _buildLineList(theme, lyrics, currentLine),
+          child: _buildLineList(theme, lyrics, currentLine, withTranslation),
         );
       },
     );
@@ -487,12 +524,18 @@ class _LyricPaneState extends State<_LyricPane> {
     ThemeData theme,
     List<LyricLine> lyrics,
     int currentLine,
+    bool withTranslation,
   ) {
+    final double extent = withTranslation
+        ? _translatedLineExtent
+        : _lineExtent;
     return LayoutBuilder(
       builder: (BuildContext context, BoxConstraints constraints) {
         // 上下各留半屏空白，首末行也能停在视口正中。
-        final double verticalPad = ((constraints.maxHeight - _lineExtent) / 2)
-            .clamp(0.0, double.infinity);
+        final double verticalPad = ((constraints.maxHeight - extent) / 2).clamp(
+          0.0,
+          double.infinity,
+        );
         return Listener(
           onPointerSignal: (PointerSignalEvent event) {
             // 桌面上滚轮走 PointerSignal，不一定产生 UserScrollNotification。
@@ -515,13 +558,16 @@ class _LyricPaneState extends State<_LyricPane> {
                   .copyWith(scrollbars: false),
               child: ListView.builder(
                 controller: _scroll,
-                itemExtent: _lineExtent,
+                // itemExtent 仍然固定（无译文 56 / 带译文 76），
+                // 保证「行号 × 行高 = 居中偏移」的换算与跟随滚动继续精确。
+                itemExtent: extent,
                 padding: EdgeInsets.symmetric(vertical: verticalPad),
                 itemCount: lyrics.length,
                 itemBuilder: (BuildContext context, int index) {
                   final LyricLine line = lyrics[index];
                   return _LyricLineTile(
                     text: line.text,
+                    translation: withTranslation ? line.translation : '',
                     time: line.time,
                     isCurrent: index == currentLine,
                     onDoubleTap: () {
@@ -541,15 +587,22 @@ class _LyricPaneState extends State<_LyricPane> {
 
 /// 单行歌词：整体居中，hover 高亮并在文本后补上该行时间戳，
 /// 双击跳到该行时间点（单击留给浏览，避免误触跳走）。
+///
+/// 带译文时在主歌词下方叠一行小一号译文（居中），整行仍是固定槽位高度，
+/// 由 [_LyricPaneState] 统一提供更宽的 itemExtent，不会裁切。
 class _LyricLineTile extends StatefulWidget {
   const _LyricLineTile({
     required this.text,
     required this.time,
     required this.isCurrent,
     required this.onDoubleTap,
+    this.translation = '',
   });
 
   final String text;
+
+  /// 译文，空串表示本行没有翻译（此时不渲染、不占位）。
+  final String translation;
 
   /// 该行对应的时间点，hover 时显示在歌词后面，方便判断会跳到哪一段。
   final Duration time;
@@ -573,6 +626,8 @@ class _LyricLineTileState extends State<_LyricLineTile> {
     final Color color = widget.isCurrent
         ? palette.emphasized
         : (_hovered ? palette.textPrimary : palette.textSecondary);
+    final String translation = widget.translation.trim();
+    final bool hasTranslation = translation.isNotEmpty;
 
     return MouseRegion(
       cursor: SystemMouseCursors.click,
@@ -595,23 +650,52 @@ class _LyricLineTileState extends State<_LyricLineTile> {
               // 左右各留一个等宽槽位：歌词视觉居中，时间固定在行尾。
               const SizedBox(width: _timeSlotWidth),
               Expanded(
-                child: AnimatedDefaultTextStyle(
-                  duration: const Duration(milliseconds: 200),
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  textAlign: TextAlign.center,
-                  style:
-                      (widget.isCurrent
-                              ? theme.textTheme.headlineSmall
-                              : theme.textTheme.titleMedium)
-                          ?.copyWith(
-                            color: color,
-                            fontWeight: widget.isCurrent
-                                ? FontWeight.w700
-                                : FontWeight.w400,
-                          ) ??
-                      const TextStyle(),
-                  child: Text(widget.text, textAlign: TextAlign.center),
+                child: Column(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  mainAxisSize: MainAxisSize.min,
+                  children: <Widget>[
+                    AnimatedDefaultTextStyle(
+                      duration: const Duration(milliseconds: 200),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      textAlign: TextAlign.center,
+                      style:
+                          (widget.isCurrent
+                                  ? theme.textTheme.headlineSmall
+                                  : theme.textTheme.titleMedium)
+                              ?.copyWith(
+                                color: color,
+                                fontWeight: widget.isCurrent
+                                    ? FontWeight.w700
+                                    : FontWeight.w400,
+                              ) ??
+                          const TextStyle(),
+                      child: Text(
+                        widget.text,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        textAlign: TextAlign.center,
+                      ),
+                    ),
+                    // 译文：小一号、居中；当前行用 emphasized 淡色，其余 textSecondary。
+                    // 没有译文时整块不出现，行内不留空白。
+                    if (hasTranslation) ...<Widget>[
+                      const SizedBox(height: AppSpacing.xxs),
+                      Text(
+                        translation,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        textAlign: TextAlign.center,
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: widget.isCurrent
+                              ? palette.emphasized.withValues(alpha: 0.78)
+                              : palette.textSecondary,
+                          fontWeight: FontWeight.w400,
+                          height: 1.2,
+                        ),
+                      ),
+                    ],
+                  ],
                 ),
               ),
               SizedBox(

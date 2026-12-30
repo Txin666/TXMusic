@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
+import '../../../core/network/kugou_client.dart';
 import '../../../core/network/kugou_providers.dart';
 import '../../../core/network/kugou_session.dart';
 import '../../../core/utils/formatters.dart';
@@ -193,7 +194,8 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
     final String? errorBanner = my.likedError;
     final String? fallbackNote = useLocal && errorBanner == null
         ? (session.isLoggedIn
-              ? '账号暂无「我喜欢」歌单，先展示本机收藏'
+              ? '账号云端「我喜欢」还没建档（新注册账号常见），先展示本机收藏。'
+                    '该容器只能由官方端建：用同一账号在官方酷狗收藏任意一首歌，回来刷新即可'
               : '未登录，展示本机收藏')
         : null;
 
@@ -241,13 +243,27 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
               song: entry.value,
               index: entry.key,
               trailing: useLocal
-                  ? IconButton(
-                      tooltip: '取消收藏',
-                      onPressed: () => ref
-                          .read(libraryProvider.notifier)
-                          .toggleFavorite(entry.value),
-                      icon: const Icon(Icons.favorite_rounded, size: 18),
-                      color: context.palette.emphasized,
+                  ? Builder(
+                      builder: (BuildContext buttonContext) => IconButton(
+                        tooltip: '取消收藏',
+                        onPressed: () async {
+                          try {
+                            await ref
+                                .read(libraryProvider.notifier)
+                                .toggleFavorite(entry.value);
+                          } on KugouApiException catch (error) {
+                            if (!buttonContext.mounted) {
+                              return;
+                            }
+                            showAppSnackBar(
+                              buttonContext,
+                              '取消收藏失败：${error.message}',
+                            );
+                          }
+                        },
+                        icon: const Icon(Icons.favorite_rounded, size: 18),
+                        color: context.palette.emphasized,
+                      ),
                     )
                   : Text(
                       Formatters.duration(entry.value.duration),

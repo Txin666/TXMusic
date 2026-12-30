@@ -28,6 +28,9 @@ class KugouCollectApi {
   /// 「我喜欢」在 cloudlist 中的固定 listid。
   static const int likedListId = 2;
 
+  /// 「我喜欢」歌单名：替未建档账号建档时用它，与官方端保持一致。
+  static const String likedListName = '我喜欢';
+
   /// 单页上限：与歌单曲目一致，300 首一页实测可用。
   static const int _pageSize = 300;
 
@@ -116,14 +119,12 @@ class KugouCollectApi {
     if (song.hash.isEmpty) {
       throw const KugouApiException('这首歌缺少 hash，无法收藏');
     }
+    final String payload = _collectPayload(song);
     final Map<String, dynamic> json = await _client.getJson(
       '/playlist/tracks/add',
-      query: <String, dynamic>{
-        'listid': likedListId,
-        'data': _collectPayload(song),
-      },
+      query: <String, dynamic>{'listid': likedListId, 'data': payload},
     );
-    _ensureAcceptedWithRetry(json, '收藏', song.hash);
+    await _ensureAcceptedWithRetry(json, '收藏', song.hash);
   }
 
   /// 收藏结果校验：`30227` 时回拉列表核验，避免把「已收藏」误报成失败。
@@ -145,6 +146,19 @@ class KugouCollectApi {
       if (await _isAlreadyLiked(hash)) {
         return;
       }
+      // 列表里没有、写也被拒：再分辨「账号压根没有云歌单档案」。
+      // 实测新注册账号 / 从未在官方端收藏过的账号就是这个状态，
+      // 这种情况提示"重新登录"是误导，应直接告诉用户去官方端点一次收藏。
+      if (await isCloudNotReady()) {
+        bootLog(
+          '[收藏] 云歌单未建档 action=$action hash=$hash '
+          'useridTail=${_tail(_client.session.userid)} raw=$json',
+        );
+        // 自动建档已用空白账号实测证伪：`/playlist/add` 与收藏写接口同属
+        // cloudlist 歌单域，未建档账号连它也一并 30227，重放没有意义。
+        // 这里不再多发一次必然失败的写请求，直接给官方端引导。
+        throw LikedCloudNotReadyException(path: error.path, code: error.code);
+      }
       // 走到这里说明写接口确实被拒、且列表里也没有这首：多半是登录态失效。
       // 把登录态关键信息（不含 token 明文）落进启动日志，方便在别的机器上定位。
       bootLog(
@@ -160,6 +174,132 @@ class KugouCollectApi {
         path: error.path,
         code: error.code,
       );
+    }
+  }
+
+  /// 当前账号的云歌单索引里**是否还没有「我喜欢」容器**（即未建档）。
+  ///
+  /// 判据只认 `/user/playlist` 的索引：已建档账号返回 200 且 `info` 里必然
+  /// 有 `listid = 2`；未建档的新账号读索引同样被 30227 拒绝。
+  ///
+  /// 为什么不看 `/user/cloud`：实测**已初始化账号**的 `list_count` 也常年是
+  /// 0（该字段统计的是云盘而非歌单），拿它判断会把正常账号误判成新账号。
+  /// 查询异常一律返回 false，宁可退回原来的 30227 提示，也不误报。
+  Future<bool> isCloudNotReady() async {
+    if (!_client.session.isLoggedIn) {
+      return false;
+    }
+    try {
+      final Map<String, dynamic> json = await _client.getJson(
+        '/user/playlist',
+        query: <String, dynamic>{
+          'userid': _client.session.userid,
+          'page': 1,
+          'pagesize': 100,
+          // 内置服务对 200 响应做了 2 分钟 URL 级缓存（apicache），
+          // 建档/收藏后立刻回查会拿到旧快照，必须带时间戳破缓存。
+          'timestamp': DateTime.now().millisecondsSinceEpoch,
+        },
+      );
+      final Map<String, dynamic>? data = JsonUtils.asMap(json['data']);
+      if (data == null) {
+        return false;
+      }
+      final List<Map<String, dynamic>> info = JsonUtils.asMapList(
+        JsonUtils.pick(data, const <String>['info', 'list']),
+      );
+      if (info.isEmpty) {
+        return true;
+      }
+      return !info.any(
+        (Map<String, dynamic> item) =>
+            JsonUtils.integer(
+              JsonUtils.pick(item, const <String>['listid', 'list_id']),
+            ) ==
+            likedListId,
+      );
+    } on KugouApiException catch (error) {
+      return error.code == 30227 || error.code == 20010;
+    } on Object {
+      return false;
+    }
+  }
+
+  /// 替「未建档」账号在 cloudlist 域建一个歌单，尝试触发服务端初始化。
+  ///
+  /// **实测结论（2026-11-18，空白账号 userid 尾号 6536 全流程验证）：
+  /// 这条路对真·空白账号无效，不要再接回收藏链路。**
+  /// - 该账号 `/user/detail`、`/user/cloud`、`/playhistory/upload` 全部 200，
+  ///   说明 token 与签名都没问题；
+  /// - 但 cloudlist **歌单域**整域拒绝：`/user/playlist`、`/playlist/tracks/add`、
+  ///   `/playlist/tracks/del`、`/playlist/update`、`/playlist/sort` 以及
+  ///   `/playlist/add`（type=0 新建、type=1 收藏）**全部 30227**，
+  ///   连续观察 30 分钟无变化，不存在风控冷却；
+  /// - 之前「add_list 能建出 listid=24/25」的成功记录来自**已建档**账号，
+  ///   那只证明已建档账号能建普通歌单，不能证明能触发建档。
+  ///
+  /// 另外 listid=1「默认收藏」、listid=2「我喜欢」带 `is_def=1/2` 标记、
+  /// `create_time` 停在 2019 年，是服务端预置的系统歌单，客户端造不出同 id 容器。
+  /// 所以未建档账号只能靠官方客户端做一次收藏，由服务端补建这两个容器；
+  /// 本方法留在代码里仅用于将来服务端行为变化时复验，判定口径仍是
+  /// 「回查索引里真的出现 listid=2」。
+  Future<bool> bootstrapCloud() async {
+    if (!_client.session.isLoggedIn) {
+      return false;
+    }
+    try {
+      await _client.getJson(
+        '/playlist/add',
+        query: <String, dynamic>{
+          'name': likedListName,
+          // 必须是数字 0：服务端按 `type === 0` 判定「新建自建歌单」，
+          // 传字符串会漏掉 last_time/last_area 两个参数。
+          'type': 0,
+          'is_pri': 0,
+          'list_create_userid': _client.session.userid,
+          // 破掉内置服务的 2 分钟 URL 缓存。
+          'timestamp': DateTime.now().millisecondsSinceEpoch,
+        },
+      );
+      bootLog('[建档] add_list 调用完成 useridTail=${_tail(_client.session.userid)}');
+    } on KugouApiException catch (error) {
+      // 未建档账号连写接口都被拒：不抛出，交由上层给引导文案。
+      bootLog('[建档] add_list 被拒 code=${error.code} path=${error.path}');
+      return false;
+    } on Object catch (error) {
+      bootLog('[建档] add_list 异常 $error');
+      return false;
+    }
+
+    try {
+      final Map<String, dynamic> json = await _client.getJson(
+        '/user/playlist',
+        query: <String, dynamic>{
+          'userid': _client.session.userid,
+          'page': 1,
+          'pagesize': 100,
+          'timestamp': DateTime.now().millisecondsSinceEpoch,
+        },
+      );
+      final Map<String, dynamic>? data = JsonUtils.asMap(json['data']);
+      if (data == null) {
+        return false;
+      }
+      final List<Map<String, dynamic>> info = JsonUtils.asMapList(
+        JsonUtils.pick(data, const <String>['info', 'list']),
+      );
+      final bool ready = info.any(
+        (Map<String, dynamic> item) =>
+            JsonUtils.integer(
+              JsonUtils.pick(item, const <String>['listid', 'list_id']),
+            ) ==
+            likedListId,
+      );
+      bootLog('[建档] 回查 listid=$likedListId 是否存在 → $ready（歌单数 ${info.length}）');
+      return ready;
+    } on Object catch (error) {
+      bootLog('[建档] 回查失败 $error');
+      return false;
     }
   }
 
@@ -232,6 +372,27 @@ class KugouCollectApi {
       throw KugouApiException('$action失败（status=$status）');
     }
   }
+}
+
+/// 账号在 cloudlist 域**还没有「我喜欢」容器**（新注册 / 从未在官方端收藏过）。
+///
+/// 实测特征（同一账号同时成立）：
+/// - `/user/playlist`、`/playlist/tracks/add` 一律 30227，换 listid 也无解；
+/// - `/playlist/track/all` 返回 20010 `get other list file fail`；
+/// - 同 token 下 `/user/detail` 正常，说明登录态本身没问题。
+///
+/// 已建档账号的 listid=1/2 由服务端预置（`is_def=1/2`），客户端造不出同 id
+/// 的容器，`/playlist/add` 在未建档账号上同样 30227（详见
+/// [KugouCollectApi.bootstrapCloud] 的实测记录），所以只能由官方客户端
+/// 收藏一次来补建；应用内不再假装尝试。
+class LikedCloudNotReadyException extends KugouApiException {
+  const LikedCloudNotReadyException({super.path, super.code})
+    : super(
+        '这个酷狗账号的云端「我喜欢」还没建档（新账号常见），'
+        '接口层不开放给第三方初始化：请先用同一账号在官方酷狗'
+        '（App 或网页版）收藏任意一首歌，再回来刷新，'
+        '云端歌单容器建好后本应用即可正常收藏',
+      );
 }
 
 /// 「我喜欢」快照：曲目列表 + `hash → fileid` 映射。
